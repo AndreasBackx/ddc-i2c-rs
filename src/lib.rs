@@ -33,6 +33,7 @@ pub use enumerate::Enumerator as I2cDeviceEnumerator;
 pub struct I2cDdc<I> {
     inner: I,
     delay: Delay,
+    edid_read_chunk_len: Option<usize>,
 }
 
 /// DDC/CI on Linux i2c-dev
@@ -45,12 +46,21 @@ pub fn from_i2c_device<P: AsRef<::std::path::Path>>(p: P) -> ::std::io::Result<I
     Ok(I2cDdc::new(::i2c_linux::I2c::from_path(p)?))
 }
 
+/// Returns the Linux i2c device node path used by this handle.
+#[cfg(all(target_os = "linux", feature = "i2c-linux"))]
+pub fn i2c_device_path(ddc: &I2cDeviceDdc) -> ::std::io::Result<::std::path::PathBuf> {
+    use std::os::unix::io::AsRawFd;
+
+    std::fs::read_link(format!("/proc/self/fd/{}", ddc.inner_ref().inner_ref().as_raw_fd()))
+}
+
 impl<I> I2cDdc<I> {
     /// Create a new DDC/CI handle with an existing open device.
     pub fn new(i2c: I) -> Self {
         I2cDdc {
             inner: i2c,
             delay: Default::default(),
+            edid_read_chunk_len: None,
         }
     }
 
@@ -70,30 +80,65 @@ impl<I> I2cDdc<I> {
     }
 }
 
-// TODO: impl with BulkTransfer?
-impl<I: i2c::Address + i2c::BlockTransfer> Edid for I2cDdc<I> {
-    type EdidError = I::Error;
-
-    fn read_edid(&mut self, mut offset: u8, mut data: &mut [u8]) -> Result<usize, I::Error> {
+impl<I: i2c::Address + i2c::BlockTransfer> I2cDdc<I> {
+    fn read_edid_with_chunk(
+        &mut self,
+        mut offset: u8,
+        mut data: &mut [u8],
+        chunk_len: usize,
+    ) -> Result<usize, I::Error> {
         self.inner.set_slave_address(ddc::I2C_ADDRESS_EDID, false)?;
 
         let mut len = 0;
         while !data.is_empty() {
-            let datalen = cmp::min(0x80, data.len());
+            let datalen = cmp::min(chunk_len, data.len());
             let read = self.inner.i2c_read_block_data(offset, &mut data[..datalen])?;
             if read == 0 {
-                break
+                break;
             }
             len += read;
             offset = if let Some(offset) = offset.checked_add(read as u8) {
                 offset
             } else {
-                break
+                break;
             };
             data.resize_from(read);
         }
 
         Ok(len)
+    }
+}
+
+// TODO: impl with BulkTransfer?
+impl<I: i2c::Address + i2c::BlockTransfer> Edid for I2cDdc<I> {
+    type EdidError = I::Error;
+
+    fn read_edid(&mut self, offset: u8, data: &mut [u8]) -> Result<usize, I::Error> {
+        const EDID_READ_CHUNK_LADDER: [usize; 7] = [0x80, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01];
+
+        // Some Linux DDC adapters reject larger EDID reads on the raw I2C path,
+        // so learn the largest working chunk per handle and reuse it.
+        let start_index = self
+            .edid_read_chunk_len
+            .and_then(|chunk_len| {
+                EDID_READ_CHUNK_LADDER
+                    .iter()
+                    .position(|&candidate| candidate == chunk_len)
+            })
+            .unwrap_or(0);
+
+        let mut last_err = None;
+        for &chunk_len in &EDID_READ_CHUNK_LADDER[start_index..] {
+            match self.read_edid_with_chunk(offset, data, chunk_len) {
+                Ok(len) => {
+                    self.edid_read_chunk_len = Some(chunk_len);
+                    return Ok(len);
+                },
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        Err(last_err.expect("EDID read chunk ladder must not be empty"))
     }
 }
 
@@ -157,23 +202,23 @@ impl<I: i2c::Address + i2c::ReadWrite> DdcCommandRaw for I2cDdc<I> {
                 sleep(response_delay);
                 self.inner.i2c_read(out).map_err(Error::I2c)?
             } else {
-                return Ok(out)
+                return Ok(out);
             }
         };
 
         if full_len < 2 {
-            return Err(Error::Ddc(ErrorCode::InvalidLength))
+            return Err(Error::Ddc(ErrorCode::InvalidLength));
         }
 
         let len = (out[1] & 0x7f) as usize;
 
         if out[1] & 0x80 == 0 {
             // TODO: the meaning of this bit is unclear?
-            return Err(Error::Ddc(ErrorCode::Invalid("Expected DDC/CI length bit".into())))
+            return Err(Error::Ddc(ErrorCode::Invalid("Expected DDC/CI length bit".into())));
         }
 
         if full_len < len + 2 {
-            return Err(Error::Ddc(ErrorCode::InvalidLength))
+            return Err(Error::Ddc(ErrorCode::InvalidLength));
         }
 
         let checksum = Self::checksum(
@@ -183,7 +228,7 @@ impl<I: i2c::Address + i2c::ReadWrite> DdcCommandRaw for I2cDdc<I> {
         );
 
         if out[2 + len] != checksum {
-            return Err(Error::Ddc(ErrorCode::InvalidChecksum))
+            return Err(Error::Ddc(ErrorCode::InvalidChecksum));
         }
 
         Ok(&mut out[2..2 + len])

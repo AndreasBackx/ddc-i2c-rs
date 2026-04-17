@@ -57,16 +57,16 @@ impl Iterator for Enumerator {
             let skip_prefix = ["SMBus", "soc:i2cdsi", "smu", "mac-io", "u4"];
 
             if skip_prefix.iter().any(|p| name.as_bytes().starts_with(p.as_bytes())) {
-                continue
+                continue;
             }
 
             let mut i2c = I2cDdc::new(i2c);
 
             if i2c.read_edid(0, &mut [0u8; 0x80]).is_err() {
-                continue
+                continue;
             }
 
-            return Some(i2c)
+            return Some(i2c);
         }
 
         None
