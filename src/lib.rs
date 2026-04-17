@@ -19,12 +19,15 @@
 
 use {
     ddc::{DdcCommand, DdcCommandMarker, DdcCommandRaw, DdcCommandRawMarker, DdcHost, Delay, Eddc, Edid, ErrorCode},
+    log::{debug, trace},
     resize_slice::ResizeSlice,
     std::{cmp, error, fmt, io, iter, thread::sleep, time::Duration},
 };
 
 #[cfg(all(target_os = "linux", feature = "with-linux-enumerate"))]
 mod enumerate;
+#[cfg(all(target_os = "linux", feature = "i2c-linux"))]
+mod linux_drm;
 #[cfg(all(target_os = "linux", feature = "with-linux-enumerate"))]
 pub use enumerate::Enumerator as I2cDeviceEnumerator;
 
@@ -107,17 +110,10 @@ impl<I: i2c::Address + i2c::BlockTransfer> I2cDdc<I> {
 
         Ok(len)
     }
-}
 
-// TODO: impl with BulkTransfer?
-impl<I: i2c::Address + i2c::BlockTransfer> Edid for I2cDdc<I> {
-    type EdidError = I::Error;
+    fn read_edid_raw_with_fallback(&mut self, offset: u8, data: &mut [u8]) -> Result<usize, I::Error> {
+        const EDID_READ_CHUNK_LADDER: [usize; 5] = [0x10, 0x08, 0x04, 0x02, 0x01];
 
-    fn read_edid(&mut self, offset: u8, data: &mut [u8]) -> Result<usize, I::Error> {
-        const EDID_READ_CHUNK_LADDER: [usize; 7] = [0x80, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01];
-
-        // Some Linux DDC adapters reject larger EDID reads on the raw I2C path,
-        // so learn the largest working chunk per handle and reuse it.
         let start_index = self
             .edid_read_chunk_len
             .and_then(|chunk_len| {
@@ -139,6 +135,52 @@ impl<I: i2c::Address + i2c::BlockTransfer> Edid for I2cDdc<I> {
         }
 
         Err(last_err.expect("EDID read chunk ladder must not be empty"))
+    }
+}
+
+// TODO: impl with BulkTransfer?
+impl<I: i2c::Address + i2c::BlockTransfer> Edid for I2cDdc<I> {
+    type EdidError = I::Error;
+
+    fn read_edid(&mut self, offset: u8, data: &mut [u8]) -> Result<usize, I::Error> {
+        self.read_edid_raw_with_fallback(offset, data)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "i2c-linux"))]
+impl I2cDeviceDdc {
+    #[doc(hidden)]
+    pub fn read_edid_with_drm_fallback(&mut self, offset: u8, data: &mut [u8]) -> Result<usize, io::Error> {
+        if let Ok(device_path) = i2c_device_path(self) {
+            trace!("resolved ddc-i2c handle to device path {}", device_path.display());
+
+            if let Ok(i2c_sysfs_path) = linux_drm::canonical_i2c_sysfs_path(&device_path) {
+                if let Ok(connectors) = linux_drm::scan_connector_edids() {
+                    if let Some(connector) = linux_drm::match_connector(&connectors, &i2c_sysfs_path) {
+                        let offset = offset as usize;
+                        let available = connector.edid.len().saturating_sub(offset);
+                        let copy_len = available.min(data.len());
+                        data[..copy_len].copy_from_slice(&connector.edid[offset..offset + copy_len]);
+                        debug!(
+                            "using drm edid for device {} from connector '{}' ({})",
+                            device_path.display(),
+                            connector.connector_name,
+                            connector.connector_path.display()
+                        );
+                        return Ok(copy_len);
+                    }
+
+                    debug!(
+                        "no drm connector mapping found for device {} at {}; falling back to raw ddc edid",
+                        device_path.display(),
+                        i2c_sysfs_path.display()
+                    );
+                }
+            }
+        }
+
+        trace!("reading EDID directly over DDC");
+        self.read_edid_raw_with_fallback(offset, data).map_err(Into::into)
     }
 }
 

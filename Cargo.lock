@@ -31,6 +31,7 @@ dependencies = [
  "edid",
  "i2c",
  "i2c-linux",
+ "log",
  "resize-slice",
 ]
 
@@ -91,6 +92,12 @@ dependencies = [
  "libc",
  "pkg-config",
 ]
+
+[[package]]
+name = "log"
+version = "0.4.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "mccs"

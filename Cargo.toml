@@ -29,6 +29,7 @@ maintenance = { status = "passively-maintained" }
 [dependencies]
 ddc = "0.2"
 i2c = "0.1"
+log = "0.4"
 resize-slice = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
