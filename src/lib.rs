@@ -79,7 +79,7 @@ impl<I: i2c::Address + i2c::BlockTransfer> Edid for I2cDdc<I> {
 
         let mut len = 0;
         while !data.is_empty() {
-            let datalen = cmp::min(0x80, data.len());
+            let datalen = cmp::min(0x10, data.len());
             let read = self.inner.i2c_read_block_data(offset, &mut data[..datalen])?;
             if read == 0 {
                 break
